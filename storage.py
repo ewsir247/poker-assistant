@@ -112,6 +112,12 @@ class Storage:
             equity = item["payload"].get("hero_equity")
             if isinstance(equity, (int, float)):
                 equities.append(float(equity))
+        parsed_events = []
+        for event in events:
+            payload = event.get("payload")
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            parsed_events.append({"created_at": event["created_at"], "kind": event["kind"], "payload": payload})
         report = {
             "hands": len(self.list_hands()),
             "analyses": len(analyses),
@@ -123,6 +129,49 @@ class Storage:
             report["equity_ge_65"] = sum(1 for value in equities if value >= 0.65) / len(equities)
         else:
             report["note"] = "Недостаточно записанных разборов для статистики."
+
+        results = [
+            item["payload"]
+            for item in parsed_events
+            if item["kind"] == "hand_result" and isinstance(item["payload"].get("net_bb"), (int, float))
+        ]
+        if results:
+            nets = [float(item["net_bb"]) for item in results]
+            wins = sum(1 for item in results if item.get("won") is True or float(item["net_bb"]) > 0)
+            report["result_hands"] = len(results)
+            report["net_bb"] = sum(nets)
+            report["winrate"] = wins / len(results)
+            report["bb_per_100"] = (sum(nets) / len(results)) * 100.0
+        else:
+            report["results_note"] = "Нет записанных результатов раздач, winrate и BB/100 не считаются."
+
+        compares = [
+            item["payload"]
+            for item in parsed_events
+            if item["kind"] == "action_compare"
+            and item["payload"].get("actual_action")
+            and item["payload"].get("recommended_action")
+        ]
+        if compares:
+            matched = sum(
+                1 for item in compares if item.get("actual_action") == item.get("recommended_action")
+            )
+            report["action_compares"] = len(compares)
+            report["action_match_rate"] = matched / len(compares)
+            ev_pairs = [
+                item
+                for item in compares
+                if isinstance(item.get("actual_ev_bb"), (int, float))
+                and isinstance(item.get("recommended_ev_bb"), (int, float))
+            ]
+            if ev_pairs:
+                report["ev_compare_samples"] = len(ev_pairs)
+                report["avg_actual_ev_bb"] = sum(float(item["actual_ev_bb"]) for item in ev_pairs) / len(ev_pairs)
+                report["avg_recommended_ev_bb"] = sum(float(item["recommended_ev_bb"]) for item in ev_pairs) / len(
+                    ev_pairs
+                )
+        else:
+            report["compare_note"] = "Нет сохранённых пар фактическое/рекомендованное действие."
         return report
 
 

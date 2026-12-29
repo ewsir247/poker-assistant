@@ -71,6 +71,18 @@ class NextCardImpact:
     probability: float
     hero_equity: float
     delta: float
+    method: str = "exact"
+    exact: bool = True
+
+
+@dataclass
+class DrawReport:
+    draws: list[str]
+    outs: list[str]
+    out_count: int
+    rule_of_2_pct: float | None
+    rule_of_4_pct: float | None
+    notes: list[str]
 
 
 def evaluate_five(cards: list[Card]) -> HandRank:
@@ -163,6 +175,46 @@ def pot_odds(pot_bb: float, to_call_bb: float, pot_includes_opponent_bet: bool =
 def call_ev_bb(equity: float, pot_bb: float, to_call_bb: float) -> float:
     """EV колла без учёта будущих улиц: equity * (pot + call) - call."""
     return equity * (pot_bb + to_call_bb) - to_call_bb
+
+
+def stack_to_pot_ratio(effective_stack_bb: float, pot_bb: float) -> float | None:
+    if pot_bb <= 0 or effective_stack_bb < 0:
+        return None
+    return effective_stack_bb / pot_bb
+
+
+def describe_draws(hero: list[Card], board: list[Card]) -> DrawReport:
+    """Ауты и дро. Правило 2/4 — учебное приближение, не точная вероятность."""
+    notes = [
+        "Ауты считаются по улучшению комбинации героя, без диапазона соперника.",
+        "Правило 2 и 4 — приближение: 1 аут ≈ 2% на одну улицу и ≈ 4% с флопа до ривера.",
+    ]
+    if len(hero) != 2 or len(board) not in {3, 4}:
+        return DrawReport([], [], 0, None, None, notes + ["Ауты считаются только на флопе и тёрне."])
+    known = list(hero) + list(board)
+    deck = remaining_deck(known)
+    current = evaluate_best(hero + board) if len(hero + board) >= 5 else None
+    outs: list[Card] = []
+    for card in deck:
+        nxt_cards = hero + board + [card]
+        if len(nxt_cards) < 5:
+            continue
+        nxt = evaluate_best(nxt_cards)
+        if current is None or nxt > current:
+            if _improves_as_draw(hero, board, card, current, nxt):
+                outs.append(card)
+    draws = _draw_labels(hero, board, outs)
+    out_count = len(outs)
+    rule2 = min(100.0, out_count * 2.0)
+    rule4 = min(100.0, out_count * 4.0) if len(board) == 3 else None
+    return DrawReport(
+        draws=draws,
+        outs=[card.code for card in outs],
+        out_count=out_count,
+        rule_of_2_pct=rule2,
+        rule_of_4_pct=rule4,
+        notes=notes,
+    )
 
 
 def remaining_deck(known: list[Card]) -> list[Card]:
@@ -336,6 +388,53 @@ def next_card_impacts(
                 probability=probability,
                 hero_equity=nxt.hero_equity,
                 delta=nxt.hero_equity - current.hero_equity,
+                method="exact" if nxt.exact else "monte_carlo",
+                exact=nxt.exact,
+            )
+        )
+    impacts.sort(key=lambda item: item.delta, reverse=True)
+    return impacts
+
+
+def next_card_impacts_vs_range(
+    hero: list[Card],
+    board: list[Card],
+    range_spec: str = "random",
+    opponents: int = 1,
+    iterations: int = 250,
+    seed: int = 42,
+) -> list[NextCardImpact]:
+    """Распределение следующих карт против диапазона. Monte Carlo, не точное значение."""
+    if len(board) not in {3, 4}:
+        return []
+    current = equity_vs_range(
+        hero,
+        board,
+        range_spec=range_spec,
+        opponents=opponents,
+        iterations=iterations,
+        seed=seed,
+    )
+    deck = remaining_deck(list(hero) + list(board))
+    probability = 1.0 / len(deck)
+    impacts: list[NextCardImpact] = []
+    for index, card in enumerate(deck):
+        nxt = equity_vs_range(
+            hero,
+            board + [card],
+            range_spec=range_spec,
+            opponents=opponents,
+            iterations=iterations,
+            seed=seed + index + 1,
+        )
+        impacts.append(
+            NextCardImpact(
+                card=card.code,
+                probability=probability,
+                hero_equity=nxt.hero_equity,
+                delta=nxt.hero_equity - current.hero_equity,
+                method="monte_carlo_range",
+                exact=False,
             )
         )
     impacts.sort(key=lambda item: item.delta, reverse=True)
@@ -469,21 +568,78 @@ def RANK_INDEX(char: str) -> int:
     return alphabet.index(value)
 
 
+def _improves_as_draw(
+    hero: list[Card],
+    board: list[Card],
+    card: Card,
+    current: HandRank | None,
+    nxt: HandRank,
+) -> bool:
+    if current is None:
+        return True
+    if nxt.category > current.category:
+        return True
+    hero_ranks = {item.rank for item in hero}
+    if card.rank in hero_ranks and nxt.category >= current.category:
+        return True
+    return False
+
+
+def _draw_labels(hero: list[Card], board: list[Card], outs: list[Card]) -> list[str]:
+    labels: list[str] = []
+    cards = hero + board
+    suit_counts = Counter(card.suit for card in cards)
+    flush_suit = next((suit for suit, count in suit_counts.items() if count == 4), None)
+    if flush_suit:
+        labels.append("флеш-дро")
+    straight_ranks = _straight_out_ranks(hero, board)
+    if len(straight_ranks) >= 2:
+        labels.append("двустороннее стрит-дро")
+    elif len(straight_ranks) == 1:
+        labels.append("гатшот")
+    board_ranks = [card.rank for card in board]
+    if board_ranks and all(card.rank > max(board_ranks) for card in hero) and hero[0].rank != hero[1].rank:
+        labels.append("оверкарты")
+    if not labels and outs:
+        labels.append("карты усиления")
+    return labels
+
+
+def _straight_out_ranks(hero: list[Card], board: list[Card]) -> set[int]:
+    current_cards = hero + board
+    current_straight = False
+    if len(current_cards) >= 5:
+        current_straight = evaluate_best(current_cards).category in {4, 8}
+    if current_straight:
+        return set()
+    ranks: set[int] = set()
+    known = {card.code for card in current_cards}
+    for card in remaining_deck(current_cards):
+        nxt = hero + board + [card]
+        if len(nxt) >= 5 and evaluate_best(nxt).category in {4, 8} and card.code not in known:
+            ranks.add(card.rank)
+    return ranks
+
+
 # parse_cards is re-exported for callers that already import math_engine.
 __all__ = [
+    "DrawReport",
     "EquityResult",
     "HandRank",
     "NextCardImpact",
     "PotOddsResult",
     "call_ev_bb",
+    "describe_draws",
     "describe_made_hand",
     "equity_vs_hands",
     "equity_vs_range",
     "evaluate_best",
     "evaluate_five",
     "next_card_impacts",
+    "next_card_impacts_vs_range",
     "parse_cards",
     "parse_range",
     "pot_odds",
     "remaining_deck",
+    "stack_to_pot_ratio",
 ]

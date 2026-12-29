@@ -7,11 +7,14 @@ from dataclasses import dataclass, field
 from llm import LLMError, LMStudioClient
 from math_engine import (
     call_ev_bb,
+    describe_draws,
     describe_made_hand,
     equity_vs_hands,
     equity_vs_range,
     next_card_impacts,
+    next_card_impacts_vs_range,
     pot_odds,
+    stack_to_pot_ratio,
 )
 from models import CardError, HandState, ensure_unique
 from strategy import (
@@ -70,20 +73,41 @@ class MathAgent:
                 for player in state.players
                 if not player.is_hero and player.cards_visible and len(player.hole_cards) == 2 and not player.folded
             ]
+            live_opponents = [p for p in state.players if not p.is_hero and not p.folded]
+            opponent_count = max(1, len(live_opponents))
+            next_card_note = ""
             if visible_opponents and state.mode.value == "simulator":
                 equity = equity_vs_hands(hero.hole_cards, visible_opponents, state.board, seed=self.seed)
                 impacts = next_card_impacts(hero.hole_cards, visible_opponents, state.board, seed=self.seed)
+                next_card_note = "Следующие карты посчитаны при известных картах симулятора."
             else:
                 equity = equity_vs_range(
                     hero.hole_cards,
                     state.board,
                     range_spec=range_spec,
-                    opponents=max(1, len([p for p in state.players if not p.is_hero and not p.folded])),
+                    opponents=opponent_count,
                     iterations=self.iterations,
                     seed=self.seed,
                 )
-                impacts = []
+                impacts = next_card_impacts_vs_range(
+                    hero.hole_cards,
+                    state.board,
+                    range_spec=range_spec,
+                    opponents=opponent_count,
+                    iterations=min(250, max(80, self.iterations // 8)),
+                    seed=self.seed,
+                )
+                next_card_note = (
+                    "Следующие карты против диапазона: оценка Monte Carlo / range estimate, не точное значение."
+                )
             ev_call = call_ev_bb(equity.hero_equity, state.pot_bb, to_call) if to_call else 0.0
+            draws = describe_draws(hero.hole_cards, state.board)
+            villain_stacks = [player.stack_bb for player in live_opponents]
+            effective_stack = None
+            spr = None
+            if villain_stacks and state.pot_bb > 0:
+                effective_stack = min(hero.stack_bb, min(villain_stacks))
+                spr = stack_to_pot_ratio(effective_stack, state.pot_bb)
             payload = {
                 "made_hand": describe_made_hand(hero.hole_cards, state.board),
                 "pot_bb": state.pot_bb,
@@ -98,12 +122,24 @@ class MathAgent:
                 "equity_notes": equity.notes,
                 "equity_text": equity.as_text(),
                 "call_ev_bb": ev_call,
+                "hero_stack_bb": hero.stack_bb,
+                "effective_stack_bb": effective_stack,
+                "spr": spr,
+                "draws": draws.draws,
+                "outs": draws.outs,
+                "out_count": draws.out_count,
+                "rule_of_2_pct": draws.rule_of_2_pct,
+                "rule_of_4_pct": draws.rule_of_4_pct,
+                "draw_notes": draws.notes,
+                "next_card_note": next_card_note,
                 "next_cards": [
                     {
                         "card": item.card,
                         "probability": item.probability,
                         "hero_equity": item.hero_equity,
                         "delta": item.delta,
+                        "method": item.method,
+                        "exact": item.exact,
                     }
                     for item in impacts[:8]
                 ],
@@ -113,6 +149,8 @@ class MathAgent:
                         "probability": item.probability,
                         "hero_equity": item.hero_equity,
                         "delta": item.delta,
+                        "method": item.method,
+                        "exact": item.exact,
                     }
                     for item in list(reversed(impacts[-5:]))
                 ]

@@ -1,6 +1,7 @@
 # Примеры входных данных
 
 Формат `poker-assistant-v1` описан в `demo_hands.json`.
+Базовый пример завершённой cash-раздачи PokerStars: `pokerstars_cash_sample.txt`.
 
 Проверка pot odds для первой раздачи:
 
