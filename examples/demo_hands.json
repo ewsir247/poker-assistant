@@ -1,0 +1,31 @@
+{
+  "format": "poker-assistant-v1",
+  "hands": [
+    {
+      "hand_id": "demo-ak-flop",
+      "hero": {"seat": 0, "name": "Hero", "cards": ["Ah", "Kh"], "stack_bb": 100, "position": "BTN"},
+      "opponents": [{"seat": 1, "name": "Villain", "stack_bb": 97.5, "position": "BB", "folded": false}],
+      "board": ["2c", "7d", "9s"],
+      "pot_bb": 6.5,
+      "current_bet_bb": 2.5,
+      "street": "flop",
+      "pot_includes_current_bets": true,
+      "actions": [
+        {"seat": 0, "street": "preflop", "action": "raise", "amount_bb": 2.5},
+        {"seat": 1, "street": "preflop", "action": "call", "amount_bb": 2.5},
+        {"seat": 1, "street": "flop", "action": "bet", "amount_bb": 2.5}
+      ],
+      "notes": "Демонстрационная раздача: банк 6.5 BB уже включает ставку 2.5 BB, колл 2.5 BB, pot odds = 2.5 / 9.0 = 27.8%."
+    },
+    {
+      "hand_id": "demo-split-river",
+      "hero": {"seat": 0, "name": "Hero", "cards": ["Ah", "Kd"], "stack_bb": 80, "position": "BB"},
+      "opponents": [{"seat": 1, "name": "Villain", "cards": ["Ac", "Kh"], "stack_bb": 80, "position": "BTN"}],
+      "board": ["2c", "7d", "9s", "Jh", "3s"],
+      "pot_bb": 20,
+      "current_bet_bb": 0,
+      "street": "river",
+      "notes": "Одинаковые старшие карты на сухом борде дают сплит."
+    }
+  ]
+}
