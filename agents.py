@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from engine import critic_contradiction, engine_decision
 from llm import LLMError, LMStudioClient
 from math_engine import (
     call_ev_bb,
@@ -16,7 +17,7 @@ from math_engine import (
     pot_odds,
     stack_to_pot_ratio,
 )
-from models import CardError, HandState, ensure_unique
+from models import ActionType, CardError, HandState, ensure_unique
 from strategy import (
     SYSTEM_PROMPT,
     StrategyDecision,
@@ -76,10 +77,21 @@ class MathAgent:
             live_opponents = [p for p in state.players if not p.is_hero and not p.folded]
             opponent_count = max(1, len(live_opponents))
             next_card_note = ""
-            if visible_opponents and state.mode.value == "simulator":
+            study_mode = (
+                state.mode.value == "simulator"
+                and bool(visible_opponents)
+                and len(visible_opponents) == len([p for p in live_opponents if len(p.hole_cards) == 2])
+            )
+            if study_mode:
                 equity = equity_vs_hands(hero.hole_cards, visible_opponents, state.board, seed=self.seed)
                 impacts = next_card_impacts(hero.hole_cards, visible_opponents, state.board, seed=self.seed)
-                next_card_note = "Следующие карты посчитаны при известных картах симулятора."
+                if equity.exact:
+                    next_card_note = "Следующие карты посчитаны точно при известных картах локального симулятора."
+                else:
+                    next_card_note = (
+                        "Карты симулятора известны, но пространство бордов слишком велико: "
+                        "equity и следующие карты — оценка Monte Carlo, не точное значение."
+                    )
             else:
                 equity = equity_vs_range(
                     hero.hole_cards,
@@ -117,6 +129,8 @@ class MathAgent:
                 "hero_equity": equity.hero_equity,
                 "equity_method": equity.method,
                 "equity_exact": equity.exact,
+                "equity_label": "точная" if equity.exact else "оценка",
+                "study_mode": study_mode,
                 "equity_iterations": equity.iterations,
                 "equity_seed": equity.seed,
                 "equity_notes": equity.notes,
@@ -157,7 +171,7 @@ class MathAgent:
                 if impacts
                 else [],
             }
-            method = "точный перебор" if equity.exact else "Monte Carlo"
+            method = "точный перебор" if equity.exact else "оценка Monte Carlo"
             summary = (
                 f"{payload['made_hand']}; equity {equity.hero_equity * 100:.1f}% ({method}); "
                 f"pot odds {odds.threshold * 100:.1f}%"
@@ -175,19 +189,56 @@ class StrategyAgent:
 
     def run(self, state: HandState, math_payload: dict, request_id: str, use_llm: bool = True) -> AgentResult:
         legal = legal_actions_for_state(state)
+        engine = engine_decision(state, math_payload, legal)
         if not use_llm or self.client is None:
-            decision = fallback_decision(state, legal, math_payload)
-            return AgentResult(self.name, True, decision.explanation, {"decision": decision.__dict__, "legal": _legal_dump(legal)})
-        try:
-            prompt = build_user_prompt(state, math_payload, legal)
-            response = self.client.complete(SYSTEM_PROMPT, prompt, request_id)
-            decision = parse_decision(response.text)
-            decision = validate_decision(decision, legal)
             return AgentResult(
                 self.name,
                 True,
-                decision.explanation,
-                {"decision": _decision_dump(decision), "legal": _legal_dump(legal), "raw": response.text},
+                engine.explanation,
+                {"decision": _decision_dump(engine), "legal": _legal_dump(legal), "engine": _decision_dump(engine)},
+            )
+        try:
+            prompt = build_user_prompt(state, math_payload, legal, engine)
+            response = self.client.complete(SYSTEM_PROMPT, prompt, request_id)
+            llm_decision = parse_decision(response.text)
+            llm_decision = validate_decision(llm_decision, legal) if legal else llm_decision
+            if _same_engine_action(llm_decision, engine):
+                merged = StrategyDecision(
+                    action=engine.action,
+                    amount_bb=engine.amount_bb,
+                    explanation=llm_decision.explanation,
+                    assumptions=_unique_notes(list(engine.assumptions) + list(llm_decision.assumptions)),
+                    source="engine+llm",
+                    raw=response.text,
+                )
+                return AgentResult(
+                    self.name,
+                    True,
+                    merged.explanation,
+                    {
+                        "decision": _decision_dump(merged),
+                        "legal": _legal_dump(legal),
+                        "engine": _decision_dump(engine),
+                        "raw": response.text,
+                    },
+                )
+            engine.explanation = (
+                f"{engine.explanation} Объяснение модели заменено: модель предложила "
+                f"{llm_decision.action.value}, движок оставляет {engine.action.value}."
+            )
+            engine.source = "engine"
+            return AgentResult(
+                self.name,
+                True,
+                engine.explanation,
+                {
+                    "decision": _decision_dump(engine),
+                    "legal": _legal_dump(legal),
+                    "engine": _decision_dump(engine),
+                    "llm_action": llm_decision.action.value,
+                    "raw": response.text,
+                    "model_replaced": True,
+                },
             )
         except (LLMError, ValueError) as exc:
             decision = fallback_decision(state, legal, math_payload)
@@ -195,10 +246,11 @@ class StrategyAgent:
             return AgentResult(
                 self.name,
                 False,
-                f"{exc}. Показана эвристика движка.",
+                f"{exc}. Показано решение движка.",
                 {
                     "decision": _decision_dump(decision),
                     "legal": _legal_dump(legal),
+                    "engine": _decision_dump(engine),
                     "error_kind": kind,
                     "error": str(exc),
                 },
@@ -208,31 +260,60 @@ class StrategyAgent:
 class CriticAgent:
     name = "critic"
 
-    def run(self, state: HandState, strategy_payload: dict) -> AgentResult:
+    def run(self, state: HandState, strategy_payload: dict, math_payload: dict | None = None) -> AgentResult:
         legal = legal_actions_for_state(state)
+        math_payload = math_payload or {}
+        engine = engine_decision(state, math_payload, legal)
         raw = strategy_payload.get("decision") or {}
         try:
-            decision = StrategyDecision(
-                action=raw["action"] if not isinstance(raw.get("action"), str) else __import__("models").ActionType(raw["action"]),
-                amount_bb=raw.get("amount_bb"),
-                explanation=raw.get("explanation", ""),
-                assumptions=raw.get("assumptions") or [],
-                source=raw.get("source", "unknown"),
-            )
-            if isinstance(raw.get("action"), str):
-                from models import ActionType
-
-                decision.action = ActionType(raw["action"])
-            validate_decision(decision, legal)
             hidden_leak = False
             for player in state.players:
                 if not player.is_hero and not player.cards_visible and player.hole_cards:
                     hidden_leak = True
             if hidden_leak and state.mode.value != "simulator":
-                return AgentResult(self.name, False, "Обнаружены скрытые карты вне симулятора")
-            return AgentResult(self.name, True, "Решение допустимо и согласовано с движком", {"decision": _decision_dump(decision)})
+                return AgentResult(
+                    self.name,
+                    False,
+                    "Обнаружены скрытые карты вне симулятора",
+                    {"decision": _decision_dump(engine), "engine": _decision_dump(engine)},
+                )
+            decision = _decision_from_raw(raw)
+            reason = critic_contradiction(decision, engine, math_payload, legal)
+            if reason:
+                engine.explanation = f"{engine.explanation} Критик заменил решение: {reason}."
+                engine.source = "engine"
+                return AgentResult(
+                    self.name,
+                    True,
+                    f"Критик заменил решение: {reason}",
+                    {
+                        "decision": _decision_dump(engine),
+                        "engine": _decision_dump(engine),
+                        "replaced": True,
+                        "reason": reason,
+                    },
+                )
+            decision.action = engine.action
+            decision.amount_bb = engine.amount_bb
+            return AgentResult(
+                self.name,
+                True,
+                "Решение допустимо и согласовано с движком",
+                {"decision": _decision_dump(decision), "engine": _decision_dump(engine)},
+            )
         except Exception as exc:  # noqa: BLE001
-            return AgentResult(self.name, False, f"Критик отклонил решение: {exc}")
+            engine.explanation = f"{engine.explanation} Критик отклонил решение: {exc}."
+            return AgentResult(
+                self.name,
+                True,
+                f"Критик заменил решение: {exc}",
+                {
+                    "decision": _decision_dump(engine),
+                    "engine": _decision_dump(engine),
+                    "replaced": True,
+                    "reason": str(exc),
+                },
+            )
 
 
 class ReportAgent:
@@ -258,3 +339,38 @@ def _decision_dump(decision: StrategyDecision) -> dict:
         "assumptions": decision.assumptions,
         "source": decision.source,
     }
+
+
+def _decision_from_raw(raw: dict) -> StrategyDecision:
+    action = raw.get("action")
+    if isinstance(action, str):
+        action = ActionType(action)
+    if not isinstance(action, ActionType):
+        raise ValueError("Нет действия для проверки критиком")
+    return StrategyDecision(
+        action=action,
+        amount_bb=raw.get("amount_bb"),
+        explanation=raw.get("explanation", ""),
+        assumptions=raw.get("assumptions") or [],
+        source=raw.get("source", "unknown"),
+    )
+
+
+def _unique_notes(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def _same_engine_action(llm_decision: StrategyDecision, engine: StrategyDecision) -> bool:
+    if llm_decision.action != engine.action:
+        return False
+    if engine.action in {ActionType.BET, ActionType.RAISE}:
+        if llm_decision.amount_bb is None or engine.amount_bb is None:
+            return False
+        return abs(llm_decision.amount_bb - engine.amount_bb) <= 0.051
+    return True

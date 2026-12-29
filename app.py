@@ -43,20 +43,32 @@ def run_cli_demo(use_llm: bool) -> int:
         use_llm = False
     result = orchestrator.analyze(build_demo_state(), range_spec="random", use_llm=use_llm)
     print(json.dumps({"ok": result.ok, "math": result.math, "decision": result.decision, "trace": result.trace}, ensure_ascii=False, indent=2))
-    table = Table(TableConfig(player_count=2, seed=7))
+    decision = result.decision or {}
+    math = result.math or {}
+    equity_kind = "точная" if math.get("equity_exact") else "оценка"
+    print(
+        "Рекомендация движка:",
+        decision.get("action"),
+        f"equity {math.get('hero_equity', 0) * 100:.1f}% ({equity_kind})",
+        f"порог {math.get('pot_odds', 0) * 100:.1f}%",
+        f"EV колла {math.get('call_ev_bb', 0):.2f} BB",
+    )
+    table = Table(TableConfig(player_count=2, seed=7, open_opponent_cards=True))
     table.start_hand()
     steps = 0
     while table.state and table.state.actor_seat is not None and steps < 40:
         actor = table.state.player(table.state.actor_seat)
         if actor.is_hero:
             analysis = orchestrator.analyze(table.state, use_llm=False)
-            decision = analysis.decision
-            table.apply(decision.get("action", "fold"), decision.get("amount_bb"))
+            sim_decision = analysis.decision
+            action = sim_decision.get("action") or "fold"
+            table.apply(action, sim_decision.get("amount_bb"))
         else:
             table.step_bot_if_needed(heuristic_policy)
         steps += 1
     print("Симулятор журнал:")
     print("\n".join(table.log))
+    print("Учебный режим симулятора: карты соперников открыты, постфлоп equity считается точным перебором, если лимит бордов позволяет.")
     return 0 if result.ok else 1
 
 

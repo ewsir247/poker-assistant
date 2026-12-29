@@ -7,17 +7,20 @@ import re
 from dataclasses import dataclass
 
 from models import ActionType, HandState, LegalAction
-from simulator import Table, heuristic_policy
+from simulator import Table
 
 SYSTEM_PROMPT = """Ты помощник учебного разбора No-Limit Texas Hold'em.
-Считай только по переданному состоянию и числам движка.
+Действие уже выбрал движок. Не выбирай другое действие.
+Перепиши объяснение по-русски, коротко, опираясь только на числа движка:
+equity, порог pot odds, EV колла, легальные действия и стек.
+Если equity помечена как оценка, так и напиши: это не точное значение.
 Не выдумывай скрытые карты соперников.
 Не обещай прибыль и не называй совет GTO или солвером.
 Ответь строго JSON-объектом:
 {"action":"fold|check|call|bet|raise|all-in","amount_bb":null,"explanation":"...","assumptions":["..."]}
+Поле action должно совпадать с действием движка.
 Для fold/check/call/all-in поле amount_bb должно быть null.
-Для bet/raise amount_bb — итоговая сумма ставки игрока на текущей улице в BB.
-Объяснение пиши по-русски, коротко.
+Для bet/raise amount_bb — итоговая сумма ставки игрока на текущей улице в BB, как у движка.
 """
 
 
@@ -31,7 +34,12 @@ class StrategyDecision:
     raw: str = ""
 
 
-def build_user_prompt(state: HandState, math_payload: dict, legal: list[LegalAction]) -> str:
+def build_user_prompt(
+    state: HandState,
+    math_payload: dict,
+    legal: list[LegalAction],
+    engine_decision: StrategyDecision | None = None,
+) -> str:
     payload = {
         "state": state.public_view(),
         "engine": math_payload,
@@ -45,6 +53,12 @@ def build_user_prompt(state: HandState, math_payload: dict, legal: list[LegalAct
         ],
         "amount_bb_semantics": "для bet/raise итоговая ставка игрока на текущей улице",
     }
+    if engine_decision is not None:
+        payload["engine_decision"] = {
+            "action": engine_decision.action.value,
+            "amount_bb": engine_decision.amount_bb,
+            "explanation": engine_decision.explanation,
+        }
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -91,31 +105,26 @@ def validate_decision(decision: StrategyDecision, legal: list[LegalAction]) -> S
 
 
 def fallback_decision(state: HandState, legal: list[LegalAction], math_payload: dict) -> StrategyDecision:
-    hero = state.hero()
-    action, amount = heuristic_policy(state, hero, legal)
-    equity = math_payload.get("hero_equity")
-    pot_odds = math_payload.get("pot_odds")
-    explanation = "Эвристика движка без модели: решение по силе руки, pot odds и доступным действиям."
-    if equity is not None and pot_odds is not None:
-        explanation = (
-            f"Эвристика движка: equity {equity * 100:.1f}%, порог колла {pot_odds * 100:.1f}%. "
-            "Это не GTO и не результат солвера."
-        )
-    return StrategyDecision(
-        action=action,
-        amount_bb=amount if action in {ActionType.BET, ActionType.RAISE} else None,
-        explanation=explanation,
-        assumptions=["Модель недоступна или вернула ошибку, использован локальный движок."],
-        source="engine",
-    )
+    from engine import engine_decision
+
+    decision = engine_decision(state, math_payload, legal)
+    decision.assumptions = list(decision.assumptions) + [
+        "Модель недоступна или вернула ошибку, использовано решение движка."
+    ]
+    return decision
 
 
 def legal_actions_for_state(state: HandState) -> list[LegalAction]:
+    if state.actor_seat is None:
+        return []
     table = Table.__new__(Table)
     table.config = type("Cfg", (), {"player_count": len(state.players), "big_blind_bb": state.big_blind_bb})()
     table.state = state
     table.log = []
-    return Table.legal_actions(table, state.actor_seat)
+    try:
+        return Table.legal_actions(table, state.actor_seat)
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _extract_json(text: str) -> dict:

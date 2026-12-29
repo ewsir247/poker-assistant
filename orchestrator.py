@@ -9,6 +9,7 @@ from agents import AgentResult, CriticAgent, MathAgent, ReportAgent, StateAgent,
 from llm import LMStudioClient
 from models import HandState
 from storage import Storage
+from strategy import legal_actions_for_state
 
 
 @dataclass
@@ -63,12 +64,22 @@ class Orchestrator:
 
         strategy_result = self.strategy_agent.run(state, math_result.payload, request_id, use_llm=use_llm)
         trace.append(strategy_result)
-        critic_result = self.critic_agent.run(state, strategy_result.payload)
+        critic_result = self.critic_agent.run(state, strategy_result.payload, math_result.payload)
         trace.append(critic_result)
         report_result = self.report_agent.run(trace)
         trace.append(report_result)
 
         decision = critic_result.payload.get("decision") or strategy_result.payload.get("decision") or {}
+        if decision and math_result.payload:
+            decision = dict(decision)
+            decision["hero_equity"] = math_result.payload.get("hero_equity")
+            decision["pot_odds"] = math_result.payload.get("pot_odds")
+            decision["call_ev_bb"] = math_result.payload.get("call_ev_bb")
+            decision["equity_exact"] = math_result.payload.get("equity_exact")
+            decision["equity_label"] = math_result.payload.get("equity_label")
+            if not legal_actions_for_state(state):
+                decision["action"] = None
+                decision["amount_bb"] = None
         result = OrchestratorResult(
             request_id=request_id,
             ok=state_result.ok and math_result.ok and critic_result.ok,

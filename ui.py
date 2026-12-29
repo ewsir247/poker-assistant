@@ -81,7 +81,13 @@ class MainWindow(QMainWindow):
             iterations=self.config.equity_iterations,
             seed=self.config.equity_seed,
         )
-        self.table = Table(TableConfig(player_count=self.config.simulator_players, seed=self.config.equity_seed))
+        self.table = Table(
+            TableConfig(
+                player_count=self.config.simulator_players,
+                seed=self.config.equity_seed,
+                open_opponent_cards=True,
+            )
+        )
         self.imported_hands: list[HandState] = []
         self.current_request_id: str | None = None
         self.busy = False
@@ -89,6 +95,7 @@ class MainWindow(QMainWindow):
         self.worker: Worker | None = None
         self.autoplay = False
         self.last_recommendation: dict | None = None
+        self.analysis_target = "trainer"
         self.hand_start_stacks: dict[int, float] = {}
         self.recorded_result_ids: set[str] = set()
         self.autoplay_timer = QTimer(self)
@@ -150,7 +157,7 @@ class MainWindow(QMainWindow):
         self.trace_view.setReadOnly(True)
         layout.addWidget(QLabel("Математика движка"))
         layout.addWidget(self.math_view)
-        layout.addWidget(QLabel("Объяснение модели / эвристики"))
+        layout.addWidget(QLabel("Рекомендация движка"))
         layout.addWidget(self.llm_view)
         layout.addWidget(QLabel("Трасса оркестратора"))
         layout.addWidget(self.trace_view)
@@ -162,9 +169,16 @@ class MainWindow(QMainWindow):
     def _simulator_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        warn = QLabel("Автоигра идёт только в собственном симуляторе. Карты соперников открыты лишь здесь.")
+        warn = QLabel(
+            "Автоигра идёт только в собственном симуляторе. "
+            "Учебный режим открывает карты соперников только здесь и не действует на импорт истории."
+        )
         warn.setObjectName("warn")
         layout.addWidget(warn)
+        self.study_mode = QCheckBox("Учебный режим: открыть карты соперников и считать equity точно")
+        self.study_mode.setChecked(True)
+        self.study_mode.toggled.connect(self._on_study_mode_toggled)
+        layout.addWidget(self.study_mode)
         row = QHBoxLayout()
         self.players_box = QComboBox()
         self.players_box.addItems(["2", "6"])
@@ -204,9 +218,13 @@ class MainWindow(QMainWindow):
         layout.addLayout(actions)
         self.sim_view = QPlainTextEdit()
         self.sim_view.setReadOnly(True)
+        self.sim_advice = QPlainTextEdit()
+        self.sim_advice.setReadOnly(True)
         self.sim_log = QPlainTextEdit()
         self.sim_log.setReadOnly(True)
         layout.addWidget(self.sim_view)
+        layout.addWidget(QLabel("Совет движка"))
+        layout.addWidget(self.sim_advice)
         layout.addWidget(QLabel("Журнал"))
         layout.addWidget(self.sim_log)
         exp = QHBoxLayout()
@@ -245,6 +263,11 @@ class MainWindow(QMainWindow):
         self.history_view = QTextEdit()
         self.history_view.setReadOnly(True)
         layout.addWidget(self.history_view)
+        self.history_analysis = QPlainTextEdit()
+        self.history_analysis.setReadOnly(True)
+        layout.addWidget(QLabel("Разбор выбранной руки"))
+        layout.addWidget(self.history_analysis)
+        self.analysis_target = "trainer"
         self.import_btn.clicked.connect(self.import_history)
         self.refresh_btn.clicked.connect(self.refresh_history)
         self.report_btn.clicked.connect(self.show_report)
@@ -300,6 +323,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Ошибка ввода", str(exc))
             return
+        self.analysis_target = "trainer"
         self._run_analysis(state, self.range_spec.text().strip() or "random")
 
     def _manual_state(self) -> HandState:
@@ -344,51 +368,20 @@ class MainWindow(QMainWindow):
     def _on_analysis_done(self, result) -> None:
         if self.current_request_id and result.request_id != self.current_request_id:
             return
-        math = result.math
-        lines = [
-            f"Комбинация: {math.get('made_hand')}",
-            f"Банк: {math.get('pot_bb')} BB, колл: {math.get('to_call_bb')} BB",
-            f"Pot odds: {math.get('pot_odds', 0) * 100:.1f}% ({math.get('pot_odds_formula')})",
-            math.get("equity_text", ""),
-            f"EV колла без будущих улиц: {math.get('call_ev_bb', 0):.2f} BB",
-        ]
-        if math.get("spr") is not None:
-            lines.append(
-                f"SPR: {math['spr']:.2f} (эффективный стек {math.get('effective_stack_bb'):.2f} BB / банк)"
-            )
-        if math.get("out_count") is not None and math.get("draws") is not None:
-            draws = ", ".join(math.get("draws") or []) or "нет явного дро"
-            lines.append(f"Дро: {draws}; ауты: {math.get('out_count')} ({', '.join(math.get('outs') or []) or '—'})")
-            if math.get("rule_of_2_pct") is not None:
-                lines.append(f"Правило 2 (приближение): {math['rule_of_2_pct']:.1f}%")
-            if math.get("rule_of_4_pct") is not None:
-                lines.append(f"Правило 4 (приближение): {math['rule_of_4_pct']:.1f}%")
-            for note in math.get("draw_notes") or []:
-                lines.append(note)
-        if math.get("next_cards"):
-            lines.append(math.get("next_card_note") or "Полезные следующие карты:")
-            for item in math["next_cards"][:5]:
-                method = "точно" if item.get("exact") else "Monte Carlo / диапазон"
-                lines.append(f"  {item['card']}: {item['delta'] * 100:+.1f} п.п. ({method})")
-        self.math_view.setPlainText("\n".join(lines))
+        math_text, decision_text = format_analysis(result)
+        if self.analysis_target == "history":
+            self.history_analysis.setPlainText(math_text + "\n\n" + decision_text)
+        else:
+            self.math_view.setPlainText(math_text)
+            self.llm_view.setPlainText(decision_text)
+            self.trace_view.setPlainText("\n".join(f"{item['name']}: {item['summary']}" for item in result.trace))
         decision = result.decision
+        math = result.math
         self.last_recommendation = {
             "action": decision.get("action"),
             "amount_bb": decision.get("amount_bb"),
             "call_ev_bb": math.get("call_ev_bb"),
         }
-        self.llm_view.setPlainText(
-            "\n".join(
-                [
-                    f"Источник: {decision.get('source')}",
-                    f"Действие: {decision.get('action')} {decision.get('amount_bb') or ''}",
-                    decision.get("explanation", ""),
-                    "Допущения: " + "; ".join(decision.get("assumptions") or []),
-                    result.error,
-                ]
-            )
-        )
-        self.trace_view.setPlainText("\n".join(f"{item['name']}: {item['summary']}" for item in result.trace))
         self.statusBar().showMessage("Разбор завершён")
 
     def cancel_request(self) -> None:
@@ -400,9 +393,19 @@ class MainWindow(QMainWindow):
         count = int(self.players_box.currentText())
         start_stack = self.config.starting_stack_bb
         self.hand_start_stacks = {seat: start_stack for seat in range(count)}
-        self.table = Table(TableConfig(player_count=count, starting_stack_bb=start_stack, seed=None))
+        self.table = Table(
+            TableConfig(
+                player_count=count,
+                starting_stack_bb=start_stack,
+                seed=None,
+                open_opponent_cards=self.study_mode.isChecked(),
+            )
+        )
         self.table.start_hand()
         self.last_recommendation = None
+        self.sim_advice.setPlainText("Учебный режим включён: equity будет точной, если перебор бордов укладывается в лимит."
+            if self.study_mode.isChecked()
+            else "Карты соперников скрыты: equity — оценка Monte Carlo, не точное значение.")
         self._render_sim()
 
     def step_sim(self) -> None:
@@ -445,6 +448,8 @@ class MainWindow(QMainWindow):
         if not self.table.state:
             return
         decision = result.decision
+        math_text, decision_text = format_analysis(result)
+        self.sim_advice.setPlainText(math_text + "\n\n" + decision_text)
         self.last_recommendation = {
             "action": decision.get("action"),
             "amount_bb": decision.get("amount_bb"),
@@ -453,10 +458,11 @@ class MainWindow(QMainWindow):
         try:
             self._apply_hero_action(decision.get("action", "fold"), decision.get("amount_bb"))
         except Exception:
-            legal = self.table.legal_actions()
-            actor = self.table.state.player(self.table.state.actor_seat)
-            action, amount = heuristic_policy(self.table.state, actor, legal)
-            self._apply_hero_action(action.value, amount)
+            from engine import engine_decision
+            from strategy import legal_actions_for_state
+
+            fallback = engine_decision(self.table.state, result.math, legal_actions_for_state(self.table.state))
+            self._apply_hero_action(fallback.action.value, fallback.amount_bb)
         self._after_sim_update()
 
     def hero_manual_action(self, action: str) -> None:
@@ -584,6 +590,8 @@ class MainWindow(QMainWindow):
             lines.append(f"{player.name} {player.position}: {cards} ({status})")
         if state.actor_seat is not None:
             lines.append(f"Ход: {state.player(state.actor_seat).name}")
+        mode = "учебный режим, карты открыты" if self.study_mode.isChecked() else "карты соперников скрыты, equity — оценка"
+        lines.append(f"Режим: {mode}")
         self.sim_view.setPlainText("\n".join(lines))
         self.sim_log.setPlainText("\n".join(self.table.log))
         self._refresh_action_buttons()
@@ -666,6 +674,7 @@ class MainWindow(QMainWindow):
         hand = self.imported_hands[row]
         if hand.actor_seat is None:
             hand.actor_seat = hand.hero().seat
+        self.analysis_target = "history"
         self._run_analysis(hand, "random")
 
     def refresh_history(self) -> None:
@@ -749,6 +758,65 @@ class MainWindow(QMainWindow):
         self.busy = False
         self.analyze_btn.setEnabled(True)
         self._refresh_action_buttons()
+
+    def _on_study_mode_toggled(self, checked: bool) -> None:
+        self.table.config.open_opponent_cards = checked
+        if self.table.state:
+            for player in self.table.state.players:
+                if not player.is_hero:
+                    player.cards_visible = checked
+            self._render_sim()
+        if checked:
+            self.statusBar().showMessage("Учебный режим симулятора: карты соперников открыты.")
+        else:
+            self.statusBar().showMessage("Карты соперников скрыты: equity считается как оценка.")
+
+
+def format_analysis(result) -> tuple[str, str]:
+    math = result.math or {}
+    exact = bool(math.get("equity_exact"))
+    equity_kind = "точная equity" if exact else "оценка equity, не точное значение"
+    lines = [
+        f"Комбинация: {math.get('made_hand')}",
+        f"Банк: {math.get('pot_bb')} BB, колл: {math.get('to_call_bb')} BB",
+        f"Pot odds: {math.get('pot_odds', 0) * 100:.1f}% ({math.get('pot_odds_formula')})",
+        f"Equity героя: {math.get('hero_equity', 0) * 100:.1f}% ({equity_kind})",
+        math.get("equity_text", ""),
+        f"EV колла без будущих улиц: {math.get('call_ev_bb', 0):.2f} BB",
+    ]
+    if math.get("spr") is not None:
+        lines.append(
+            f"SPR: {math['spr']:.2f} (эффективный стек {math.get('effective_stack_bb'):.2f} BB / банк)"
+        )
+    if math.get("out_count") is not None and math.get("draws") is not None:
+        draws = ", ".join(math.get("draws") or []) or "нет явного дро"
+        lines.append(f"Дро: {draws}; ауты: {math.get('out_count')} ({', '.join(math.get('outs') or []) or '—'})")
+        if math.get("rule_of_2_pct") is not None:
+            lines.append(f"Правило 2 (приближение): {math['rule_of_2_pct']:.1f}%")
+        if math.get("rule_of_4_pct") is not None:
+            lines.append(f"Правило 4 (приближение): {math['rule_of_4_pct']:.1f}%")
+        for note in math.get("draw_notes") or []:
+            lines.append(note)
+    if math.get("next_cards"):
+        lines.append(math.get("next_card_note") or "Полезные следующие карты:")
+        for item in math["next_cards"][:5]:
+            method = "точно" if item.get("exact") else "Monte Carlo / диапазон"
+            lines.append(f"  {item['card']}: {item['delta'] * 100:+.1f} п.п. ({method})")
+    decision = result.decision or {}
+    amount = decision.get("amount_bb")
+    amount_text = "" if amount is None else f" {amount}"
+    action_text = decision.get("action") or "нет хода"
+    decision_lines = [
+        f"Рекомендуемое действие: {action_text}{amount_text}",
+        f"Источник: {decision.get('source')}",
+        f"Equity: {decision.get('hero_equity', math.get('hero_equity', 0)) * 100:.1f}% ({decision.get('equity_label') or math.get('equity_label') or ('точная' if exact else 'оценка')})",
+        f"Порог колла: {decision.get('pot_odds', math.get('pot_odds', 0)) * 100:.1f}%",
+        f"EV колла: {decision.get('call_ev_bb', math.get('call_ev_bb', 0)):.2f} BB",
+        decision.get("explanation", ""),
+        "Допущения: " + "; ".join(decision.get("assumptions") or []),
+        result.error,
+    ]
+    return "\n".join(lines), "\n".join(item for item in decision_lines if item)
 
 
 def parse_action_history(text: str) -> list[ActionRecord]:
